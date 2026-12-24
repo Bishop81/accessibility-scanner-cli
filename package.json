@@ -1,6 +1,6 @@
 {
   "name": "accessibility-scanner-cli",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "Run axe-core WCAG accessibility checks on any URL from the command line or CI. Fail the build on new violations. By accessibilityscanner.app",
   "type": "module",
   "bin": {
@@ -10,6 +10,9 @@
     "scan.mjs",
     "README.md"
   ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "engines": {
     "node": ">=18"
   },

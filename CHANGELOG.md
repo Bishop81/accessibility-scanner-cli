@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.0
+
+Security and correctness fixes. This is a minor version rather than a patch because some of
+them can turn a build red that used to be green. Below 1.0, a minor version is where breaking
+changes go, so `^0.2.4` does not pick it up. Unpinned `npx` does.
+
+### A page that could not be scanned is no longer a pass
+
+If a page never loaded (server down, wrong hostname, timeout, crash), the CLI printed the error,
+then "Passed", and exited 0. A page that answered with an error such as 404 or 500 had its error
+page scanned instead, and could pass too. Both now count as not scanned. The CLI prints which pages
+were not scanned and exits **3**. This applies with `--fail-on none` too, and takes priority over
+exit code 1 when a run has both violations and unscanned pages.
+
+`--json` has three new fields next to `results`: `status` (`passed`, `violations` or
+`notScanned`), `exitCode`, and `notScanned` (the list of URLs).
+
+If a build starts failing with exit code 3, that page was not being checked before either.
+
+Any answer of HTTP 400 or higher counts as an error page. A redirect is judged by the page it ends
+on. If you mean to scan an error page, such as your own 404 page, use the new `--allow-http-errors`
+option, or `allow-http-errors: true` in the GitHub Action.
+
+### Chrome runs with its sandbox
+
+Chrome was started with its sandbox off, so a hostile page with a working browser exploit
+could have reached your files. The sandbox is now on.
+
+It cannot start when Chrome runs as root, which includes many containers. The CLI then stops
+with exit code 2 and explains why. If you trust every page you scan, `--no-sandbox` or
+`A11Y_NO_SANDBOX=1` turns the sandbox off, with a warning on each run. It is never turned off
+for you.
+
+### GitHub Action: inputs can no longer run as commands
+
+`urls` and `fail-on` were pasted into a shell script, so a workflow that built a URL from a
+branch name could be made to run commands. They are now passed as plain values. Several URLs
+still work, separated by spaces or new lines. Each must start with `http://` or `https://`, and
+`fail-on` must be one of its listed values. Options can no longer be passed through `urls`.
+
+This needs the `v0.3.0` tag of the Action. Older tags keep the old script.
+
 ## 0.2.4
 
 ### axe-core is pinned exactly
