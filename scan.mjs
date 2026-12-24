@@ -6,12 +6,15 @@
 
 import { chromium } from 'playwright-core';
 import { createRequire } from 'module';
+import { readFileSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
-const axePath = require.resolve('axe-core');
+const axeSource = readFileSync(require.resolve('axe-core'), 'utf8');
 
 // Ceiling on the settle pass below.
 const SETTLE_MAX_MS = 12000;
+// Ceiling on the checks themselves.
+const CHECKS_MAX_MS = 90000;
 
 // ─── Page settle (runs in page context) ───
 // Scrolls the document so lazy-loaded content actually renders, then returns to
@@ -143,7 +146,7 @@ ${C.bold}Exit codes${C.reset}
   0  every page was scanned and nothing reached the --fail-on level
   1  violations at or above the --fail-on level
   2  wrong options, or Chrome could not start
-  3  at least one page did not load or answered with HTTP 400 or higher (this applies with --fail-on none too)
+  3  at least one page did not load, answered with HTTP 400 or higher, or could not be tested (this applies with --fail-on none too)
 
 ${C.bold}Examples${C.reset}
   a11y-scan https://example.com
@@ -152,6 +155,18 @@ ${C.bold}Examples${C.reset}
 
   ${C.dim}Save history & monitor regressions at https://accessibilityscanner.app${C.reset}
 `);
+}
+
+// A page whose policy turns scripts off (`Content-Security-Policy: sandbox`) also stops timers,
+// so work inside it would never finish. Give up instead of hanging.
+class StuckPage extends Error {}
+
+function within(ms, work) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new StuckPage(`the page did not finish the checks within ${ms / 1000} seconds. It may block scripts.`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 async function scanUrl(browserCtx, url, { timeout, allowHttpErrors }) {
@@ -168,11 +183,16 @@ async function scanUrl(browserCtx, url, { timeout, allowHttpErrors }) {
     // triggered finish. Bounded, and never fatal: a page we cannot scroll is
     // still worth scanning.
     try {
-      await page.evaluate(settlePage, { maxMs: SETTLE_MAX_MS });
+      await within(SETTLE_MAX_MS + 18000, page.evaluate(settlePage, { maxMs: SETTLE_MAX_MS }));
       await page.waitForLoadState('networkidle', { timeout: 5000 });
-    } catch { /* hostile or navigating page — scan the state we have */ }
-    await page.addScriptTag({ path: axePath });
-    const out = await page.evaluate(async () => {
+    } catch (e) {
+      if (e instanceof StuckPage) throw e;
+      /* hostile or navigating page — scan the state we have */
+    }
+    // Not addScriptTag: a strict content security policy blocks that. Not bypassCSP either: it
+    // would switch on styles and scripts the policy hides from real visitors.
+    await page.evaluate(axeSource);
+    const out = await within(CHECKS_MAX_MS, page.evaluate(async () => {
       const r = await window.axe.run(document, {
         runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] },
         resultTypes: ['violations', 'incomplete', 'passes'],
@@ -1055,7 +1075,7 @@ async function checkFocusContrast(results) {
         incomplete: r.incomplete.length,
         passes: r.passes.length,
       };
-    });
+    }));
     return { url, httpStatus, ...out };
   } catch (e) {
     return { url, error: e?.message || 'scan failed', violations: [], incomplete: 0, passes: 0 };
@@ -1065,16 +1085,24 @@ async function checkFocusContrast(results) {
   }
 }
 
+// Page text goes to a terminal or a CI log. Flatten it to one plain line so it cannot send
+// terminal codes, start a line of its own (GitHub reads commands from those), or hide text.
+const plain = (value) => String(value ?? '').slice(0, 2000)
+  .replace(/\u001b\[[0-9;]*m/g, '')
+  .replace(/[\s\p{Cc}]+/gu, ' ')
+  .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '')
+  .trim().slice(0, 500);
+
 function printReport(results, failOn) {
   for (const r of results) {
     console.log(`\n${C.bold}${r.url}${C.reset} ${C.gray}${r.httpStatus ? `(HTTP ${r.httpStatus})` : ''}${C.reset}`);
-    if (r.error) { console.log(`  ${C.red}error: ${r.error}${C.reset}`); continue; }
+    if (r.error) { console.log(`  ${C.red}error: ${plain(r.error)}${C.reset}`); continue; }
     const counts = { critical: 0, serious: 0, moderate: 0, minor: 0 };
     r.violations.forEach((v) => { counts[v.impact] = (counts[v.impact] || 0) + 1; });
-    console.log(`  ${C.red}${counts.critical} critical${C.reset}  ${C.yellow}${counts.serious} serious${C.reset}  ${C.blue}${counts.moderate} moderate${C.reset}  ${C.gray}${counts.minor} minor${C.reset}  ${C.magenta}${r.incomplete} review${C.reset}  ${C.green}${r.passes} passed${C.reset}`);
+    console.log(`  ${C.red}${counts.critical} critical${C.reset}  ${C.yellow}${counts.serious} serious${C.reset}  ${C.blue}${counts.moderate} moderate${C.reset}  ${C.gray}${counts.minor} minor${C.reset}  ${C.magenta}${plain(r.incomplete)} review${C.reset}  ${C.green}${plain(r.passes)} passed${C.reset}`);
     for (const v of r.violations) {
       const col = impactColor[v.impact] || C.gray;
-      console.log(`    ${col}●${C.reset} ${col}${(v.impact || 'minor').padEnd(8)}${C.reset} ${v.id} ${C.gray}(${v.nodes})${C.reset} — ${v.help}`);
+      console.log(`    ${col}●${C.reset} ${col}${plain(v.impact || 'minor').padEnd(8)}${C.reset} ${plain(v.id)} ${C.gray}(${plain(v.nodes)})${C.reset} — ${plain(v.help)}`);
     }
   }
 }

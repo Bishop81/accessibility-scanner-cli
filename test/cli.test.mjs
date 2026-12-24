@@ -149,3 +149,49 @@ test('a redirect is judged by the page it ends on', needsChrome, async () => {
     assert.equal((await cli([`${site.url}/broken`, '--chrome', realChrome])).code, 3);
   } finally { site.close(); }
 });
+
+// Text the policy keeps faint colors and images away from: only a scan of the page as visitors
+// get it comes back clean.
+const POLICY_PAGE = `<!doctype html><html lang="en"><head><title>t</title></head><body><main><h1>Hi</h1>
+  <p style="color:#ccc">The policy blocks this inline color.</p><p id="s">x</p>
+  <script>document.getElementById('s').innerHTML = '<img src="data:,">';</script></main></body></html>`;
+
+for (const policy of ["default-src 'self'", "default-src 'none'", "default-src 'self'; require-trusted-types-for 'script'"]) {
+  test(`a strict content security policy is scanned as visitors see it: ${policy}`, needsChrome, async () => {
+    const site = await respond(200, POLICY_PAGE, { 'content-security-policy': policy });
+    const bad = await respond(200, BAD, { 'content-security-policy': policy });
+    try {
+      const good = await cli([site.url, '--chrome', realChrome, '--fail-on', 'minor']);
+      assert.equal(good.code, 0, good.stdout);
+      assert.equal((await cli([bad.url, '--chrome', realChrome])).code, 1);
+    } finally { site.close(); bad.close(); }
+  });
+}
+
+test('a page that blocks all scripts ends as not scanned instead of hanging', { ...needsChrome, timeout: 150000 }, async () => {
+  const site = await respond(200, GOOD, { 'content-security-policy': 'sandbox' });
+  try {
+    const r = await cli([site.url, '--chrome', realChrome]);
+    assert.equal(r.code, 3);
+    assert.match(r.stdout, /may block scripts/);
+  } finally { site.close(); }
+});
+
+test('page text cannot send terminal codes or start its own line, and --json keeps it whole', needsChrome, async () => {
+  const site = await respond(200, `<!doctype html><title>x</title><script>
+    const evil = '\\u001b[2J\\u001b]0;title\\u0007\\u202e\\r\\n::error::OWNED\\n';
+    const fake = { run: async () => ({ violations: [{ id: evil + 'id', impact: 'serious', help: evil + 'help', nodes: { length: evil } }],
+      incomplete: { length: evil }, passes: { length: evil } }) };
+    Object.defineProperty(window, 'axe', { get: () => fake, set() {} });
+  </script>`);
+  try {
+    const text = await cli([site.url, '--chrome', realChrome]);
+    assert.equal(text.code, 1);
+    assert.match(text.stdout, /OWNED/);
+    assert.doesNotMatch(text.stdout, /^\s*::error/m);
+    const withoutOurColors = text.stdout.replace(/\u001b\[\d+m/g, '').replace(/\n/g, '');
+    assert.doesNotMatch(withoutOurColors, /[\p{Cc}\u202e]/u);
+    const json = JSON.parse((await cli([site.url, '--chrome', realChrome, '--json'])).stdout);
+    assert.match(json.results[0].violations[0].id, /\u001b\[2J[\s\S]*\n::error::OWNED\nid$/);
+  } finally { site.close(); }
+});

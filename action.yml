@@ -47,4 +47,9 @@ runs:
             *) echo "Every item in urls must start with http:// or https://" >&2; exit 2 ;;
           esac
         done
-        npx --yes accessibility-scanner-cli "${URLS[@]}" "${OPTIONS[@]}"
+        # Run from an empty folder with its own package.json. From the checked-out code, npx would
+        # use a package or .npmrc that a pull request put there instead of ours.
+        RUN_DIR="$(mktemp -d)"
+        trap 'rm -rf "$RUN_DIR" || true' EXIT
+        echo '{}' > "$RUN_DIR/package.json"
+        (cd "$RUN_DIR" && npx --yes --package=accessibility-scanner-cli@0.3.0 -- a11y-scan "${URLS[@]}" "${OPTIONS[@]}")

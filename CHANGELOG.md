@@ -23,6 +23,18 @@ Any answer of HTTP 400 or higher counts as an error page. A redirect is judged b
 on. If you mean to scan an error page, such as your own 404 page, use the new `--allow-http-errors`
 option, or `allow-http-errors: true` in the GitHub Action.
 
+### Sites with a strict content security policy can be scanned
+
+A policy such as `script-src 'self'` used to block the scan itself. The CLI now runs its checks in a way
+the policy does not block, and without switching the policy off, so the page is tested as visitors
+see it. A page whose policy turns off all scripts (`sandbox`) cannot be tested. The CLI used to hang
+on it. It now reports it as not scanned after about 30 seconds.
+
+### Page text cannot control your terminal or CI log
+
+The report prints text from the page. Control characters, hidden characters and line breaks are now removed
+from it, so a page cannot send terminal codes or GitHub log commands. `--json` output is unchanged.
+
 ### Chrome runs with its sandbox
 
 Chrome was started with its sandbox off, so a hostile page with a working browser exploit
@@ -40,7 +52,11 @@ branch name could be made to run commands. They are now passed as plain values. 
 still work, separated by spaces or new lines. Each must start with `http://` or `https://`, and
 `fail-on` must be one of its listed values. Options can no longer be passed through `urls`.
 
-This needs the `v0.3.0` tag of the Action. Older tags keep the old script.
+The Action also runs a fixed version of the CLI, from an empty folder. Before, it ran the newest version from
+the checked-out code, where a pull request could plant a package with the same name and have it run
+instead. If you set `CHROME_PATH` for the Action, use a full path.
+
+This needs the `v0.3.0` tag of the Action. Older tags keep the old script and the newest CLI.
 
 ## 0.2.4
 

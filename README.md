@@ -40,7 +40,7 @@ The exit code tells CI what happened:
 | `0` | Every page was scanned and nothing reached the `--fail-on` level (default `serious`) |
 | `1` | Violations at or above the `--fail-on` level |
 | `2` | Wrong options, or Chrome could not start |
-| `3` | At least one page did not load or answered with HTTP 400 or higher, so there is no result for it. Applies with `--fail-on none` too, and wins over `1` |
+| `3` | At least one page did not load, answered with HTTP 400 or higher, or could not be tested, so there is no result for it. Applies with `--fail-on none` too, and wins over `1` |
 
 `--json` carries the same answer in `status` (`passed`, `violations`, `notScanned`), `exitCode`
 and `notScanned` (the URLs), next to `results`. Each result has its `httpStatus`, and an `error` if it was
