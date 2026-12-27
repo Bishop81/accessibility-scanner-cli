@@ -641,6 +641,7 @@ async function resolveColorContrast(results) {
     return base.length ? base : null;
   }
 
+  const UNSEEN_LAYER = ['pseudoContent', 'bgOverlap', 'elmPartiallyObscured', 'elmPartiallyObscuring'];
   const keep = [];
   const failed = [];
   let processed = 0;
@@ -649,6 +650,11 @@ async function resolveColorContrast(results) {
     try {
       if (processed >= MAX_NODES || overBudget()) { keep.push(node); continue; }
       processed++;
+
+      // axe saw something layersFor cannot: a pseudo-element, or an element that is not an
+      // ancestor of the text, lying over or partly behind it. Measuring the ancestors would
+      // judge a backdrop nobody sees.
+      if ((node.any || []).some((c) => c.data && UNSEEN_LAYER.includes(c.data.messageKey))) { keep.push(node); continue; }
 
       const sel = Array.isArray(node.target) ? node.target[node.target.length - 1] : node.target;
       const el = document.querySelector(sel);
