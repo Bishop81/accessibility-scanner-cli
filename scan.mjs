@@ -508,12 +508,16 @@ async function resolveColorContrast(results) {
       const image = cs.backgroundImage || 'none';
 
       if (image !== 'none') {
-        // Only the topmost layer is interpreted; stacked layers composite in ways
-        // that are not worth guessing at.
-        const first = splitTop(image)[0];
+        // Only the topmost layer is interpreted. When several are stacked, that is the
+        // whole answer only if the first one hides the rest: an opaque gradient does,
+        // anything else would leave the layers under it unmeasured.
+        const stack = splitTop(image);
+        const first = stack[0];
+        if (stack.length > 1 && first.indexOf('gradient(') === -1) return null;
         if (first.indexOf('gradient(') !== -1) {
           const g = gradientLayer(first);
           if (!g) return null;
+          if (stack.length > 1 && !g.stops.every((s) => s.a === 1)) return null;
           out.push({ kind: 'gradient', stops: g.stops, samples: g.samples });
         } else {
           // background-attachment: fixed anchors the image to the viewport, so an
@@ -652,7 +656,9 @@ async function resolveColorContrast(results) {
 
       const cs = getComputedStyle(el);
       const fg = parseRgb(cs.color);
-      if (!fg) { keep.push(node); continue; }
+      // Fully transparent text is usually painted another way (background-clip: text), so
+      // its colour says nothing about what is seen.
+      if (!fg || fg.a === 0) { keep.push(node); continue; }
 
       const rect = el.getBoundingClientRect();
       if (!rect.width || !rect.height) { keep.push(node); continue; }
@@ -670,8 +676,9 @@ async function resolveColorContrast(results) {
       const backdrops = await backdropsUnder(layers, rect, fontPx);
       if (!backdrops) { keep.push(node); continue; }
 
+      // Translucent text is seen mixed with whatever is behind it, so measure that colour.
       let worst = Infinity;
-      for (const b of backdrops) worst = Math.min(worst, contrast(fg, b));
+      for (const b of backdrops) worst = Math.min(worst, contrast(fg.a < 1 ? over(fg, b) : fg, b));
       if (!isFinite(worst)) { keep.push(node); continue; }
 
       if (worst < required) {
@@ -815,10 +822,14 @@ async function checkFocusContrast(results) {
   // check reports only failures, so null means "say nothing about this control".
   const { gradientLayer } = gradientSampling(parseRgb);
   const gradientColours = (image) => {
-    const first = splitTop(image)[0] || '';
+    const stack = splitTop(image);
+    const first = stack[0] || '';
     if (first.indexOf('gradient(') === -1) return null;
     const g = gradientLayer(first);
-    return g ? g.samples : null;
+    if (!g) return null;
+    // Stacked layers: only an opaque first gradient hides what lies under it.
+    if (stack.length > 1 && !g.stops.every((s) => s.a === 1)) return null;
+    return g.samples;
   };
   // Focusing runs inside a 4s budget, so refuse a combination big enough to blow it
   // rather than spend the whole budget on one control.
@@ -867,7 +878,7 @@ async function checkFocusContrast(results) {
 
   const worstAgainst = (fg, backdrops) => {
     let worst = Infinity;
-    for (const b of backdrops) worst = Math.min(worst, contrast(fg, b));
+    for (const b of backdrops) worst = Math.min(worst, contrast(fg.a < 1 ? over(fg, b) : fg, b));
     return worst;
   };
 
@@ -987,7 +998,8 @@ async function checkFocusContrast(results) {
         if (!isFinite(restRatio) || restRatio < required) continue;
 
         const focusFg = parseRgb(foc.color);
-        if (!focusFg) continue;
+        // Fully transparent text is usually painted another way, so say nothing about it.
+        if (!focusFg || focusFg.a === 0) continue;
         const focusBackdrops = backdropsFor(el, parseRgb(foc.bg), foc.img);
         if (!focusBackdrops) continue;
         const focusRatio = worstAgainst(focusFg, focusBackdrops);
