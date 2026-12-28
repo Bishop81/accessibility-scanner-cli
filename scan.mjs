@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 // accessibility-scanner-cli — run axe-core against URLs from the terminal / CI.
-// Exits non-zero when violations at/above the --fail-on threshold are found, so
-// it works as a CI gate. Uses playwright-core + your system Chrome (no bundled
-// browser download). By accessibilityscanner.app.
+// Exits non-zero when violations at/above the --fail-on threshold are found, or when
+// a page could not be scanned at all, so it works as a CI gate. Uses playwright-core +
+// your system Chrome (no bundled browser download). By accessibilityscanner.app.
 
 import { chromium } from 'playwright-core';
-import { readFileSync } from 'fs';
 import { createRequire } from 'module';
+import { readFileSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
 const axeSource = readFileSync(require.resolve('axe-core'), 'utf8');
 
 // Ceiling on the settle pass below.
 const SETTLE_MAX_MS = 12000;
+// Ceiling on the checks themselves.
+const CHECKS_MAX_MS = 90000;
 
 // ─── Page settle (runs in page context) ───
 // Scrolls the document so lazy-loaded content actually renders, then returns to
@@ -92,6 +94,10 @@ async function settlePage(options) {
   }
 }
 
+const EXIT = { passed: 0, violations: 1, usage: 2, notScanned: 3 };
+
+const isOn = (value) => /^(1|true)$/i.test(value || '');
+
 const SEVERITY = ['minor', 'moderate', 'serious', 'critical'];
 const C = {
   reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
@@ -101,15 +107,17 @@ const C = {
 const impactColor = { critical: C.red, serious: C.yellow, moderate: C.blue, minor: C.gray };
 
 function parseArgs(argv) {
-  const opts = { urls: [], failOn: 'serious', json: false, chromePath: process.env.CHROME_PATH || '', timeout: 30000 };
+  const opts = { urls: [], failOn: 'serious', json: false, chromePath: process.env.CHROME_PATH || '', timeout: 30000, noSandbox: isOn(process.env.A11Y_NO_SANDBOX), allowHttpErrors: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--fail-on') opts.failOn = argv[++i];
     else if (a === '--json') opts.json = true;
     else if (a === '--chrome') opts.chromePath = argv[++i];
+    else if (a === '--allow-http-errors') opts.allowHttpErrors = true;
+    else if (a === '--no-sandbox') opts.noSandbox = true;
     else if (a === '--timeout') opts.timeout = parseInt(argv[++i], 10) * 1000;
     else if (a === '-h' || a === '--help') opts.help = true;
-    else if (a.startsWith('-')) { console.error(`Unknown option: ${a}`); process.exit(2); }
+    else if (a.startsWith('-')) { console.error(`Unknown option: ${a}`); process.exit(EXIT.usage); }
     else opts.urls.push(a);
   }
   return opts;
@@ -128,7 +136,17 @@ ${C.bold}Options${C.reset}
   --json              Output machine-readable JSON instead of a report.
   --chrome <path>     Path to Chrome/Chromium (or set CHROME_PATH). Defaults to the 'chrome' channel.
   --timeout <secs>    Per-page navigation timeout (default: 30).
+  --allow-http-errors Scan pages that answer with HTTP 400 or higher, such as your own 404 page.
+                      Without it they count as not scanned.
+  --no-sandbox        Run Chrome without its sandbox (or set A11Y_NO_SANDBOX=1). Only for root
+                      or containers where the sandbox cannot start, and only for pages you trust.
   -h, --help          Show this help.
+
+${C.bold}Exit codes${C.reset}
+  0  every page was scanned and nothing reached the --fail-on level
+  1  violations at or above the --fail-on level
+  2  wrong options, or Chrome could not start
+  3  at least one page did not load, answered with HTTP 400 or higher, or could not be tested (this applies with --fail-on none too)
 
 ${C.bold}Examples${C.reset}
   a11y-scan https://example.com
@@ -139,22 +157,42 @@ ${C.bold}Examples${C.reset}
 `);
 }
 
-async function scanUrl(browserCtx, url, timeout) {
-  const page = await browserCtx.newPage();
+// A page whose policy turns scripts off (`Content-Security-Policy: sandbox`) also stops timers,
+// so work inside it would never finish. Give up instead of hanging.
+class StuckPage extends Error {}
+
+function within(ms, work) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new StuckPage(`the page did not finish the checks within ${ms / 1000} seconds. It may block scripts.`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+async function scanUrl(browserCtx, url, { timeout, allowHttpErrors }) {
+  let page;
   try {
+    page = await browserCtx.newPage();
     const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
+    const httpStatus = res ? res.status() : null;
+    if (httpStatus >= 400 && !allowHttpErrors) {
+      return { url, httpStatus, error: `the server answered with HTTP ${httpStatus}, so this is an error page and not the page you asked for. To scan it anyway, use --allow-http-errors.`, violations: [], incomplete: 0, passes: 0 };
+    }
     try { await page.waitForLoadState('networkidle', { timeout: 8000 }); } catch { /* chatty page */ }
     // Force lazy content to render before axe runs, then let the requests it
     // triggered finish. Bounded, and never fatal: a page we cannot scroll is
     // still worth scanning.
     try {
-      await page.evaluate(settlePage, { maxMs: SETTLE_MAX_MS });
+      await within(SETTLE_MAX_MS + 18000, page.evaluate(settlePage, { maxMs: SETTLE_MAX_MS }));
       await page.waitForLoadState('networkidle', { timeout: 5000 });
-    } catch { /* hostile or navigating page — scan the state we have */ }
-    // Not addScriptTag: that writes an inline <script>, which a strict Content Security Policy
-    // refuses. And not bypassCSP, which would let the page run scripts its visitors never get.
+    } catch (e) {
+      if (e instanceof StuckPage) throw e;
+      /* hostile or navigating page — scan the state we have */
+    }
+    // Not addScriptTag: a strict content security policy blocks that. Not bypassCSP either: it
+    // would switch on styles and scripts the policy hides from real visitors.
     await page.evaluate(axeSource);
-    const out = await page.evaluate(async () => {
+    const out = await within(CHECKS_MAX_MS, page.evaluate(async () => {
       const r = await window.axe.run(document, {
         runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] },
         resultTypes: ['violations', 'incomplete', 'passes'],
@@ -1185,25 +1223,34 @@ async function checkFocusContrast(results) {
         incomplete: r.incomplete.length,
         passes: r.passes.length,
       };
-    });
-    return { url, httpStatus: res ? res.status() : null, ...out };
+    }));
+    return { url, httpStatus, ...out };
   } catch (e) {
     return { url, error: e?.message || 'scan failed', violations: [], incomplete: 0, passes: 0 };
   } finally {
-    await page.close();
+    // If Chrome died mid-scan the page is already gone; the error above says so.
+    await page?.close().catch(() => {});
   }
 }
+
+// Page text goes to a terminal or a CI log. Flatten it to one plain line so it cannot send
+// terminal codes, start a line of its own (GitHub reads commands from those), or hide text.
+const plain = (value) => String(value ?? '').slice(0, 2000)
+  .replace(/\u001b\[[0-9;]*m/g, '')
+  .replace(/[\s\p{Cc}]+/gu, ' ')
+  .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '')
+  .trim().slice(0, 500);
 
 function printReport(results, failOn) {
   for (const r of results) {
     console.log(`\n${C.bold}${r.url}${C.reset} ${C.gray}${r.httpStatus ? `(HTTP ${r.httpStatus})` : ''}${C.reset}`);
-    if (r.error) { console.log(`  ${C.red}error: ${r.error}${C.reset}`); continue; }
+    if (r.error) { console.log(`  ${C.red}error: ${plain(r.error)}${C.reset}`); continue; }
     const counts = { critical: 0, serious: 0, moderate: 0, minor: 0 };
     r.violations.forEach((v) => { counts[v.impact] = (counts[v.impact] || 0) + 1; });
-    console.log(`  ${C.red}${counts.critical} critical${C.reset}  ${C.yellow}${counts.serious} serious${C.reset}  ${C.blue}${counts.moderate} moderate${C.reset}  ${C.gray}${counts.minor} minor${C.reset}  ${C.magenta}${r.incomplete} review${C.reset}  ${C.green}${r.passes} passed${C.reset}`);
+    console.log(`  ${C.red}${counts.critical} critical${C.reset}  ${C.yellow}${counts.serious} serious${C.reset}  ${C.blue}${counts.moderate} moderate${C.reset}  ${C.gray}${counts.minor} minor${C.reset}  ${C.magenta}${plain(r.incomplete)} review${C.reset}  ${C.green}${plain(r.passes)} passed${C.reset}`);
     for (const v of r.violations) {
       const col = impactColor[v.impact] || C.gray;
-      console.log(`    ${col}●${C.reset} ${col}${(v.impact || 'minor').padEnd(8)}${C.reset} ${v.id} ${C.gray}(${v.nodes})${C.reset} — ${v.help}`);
+      console.log(`    ${col}●${C.reset} ${col}${plain(v.impact || 'minor').padEnd(8)}${C.reset} ${plain(v.id)} ${C.gray}(${plain(v.nodes)})${C.reset} — ${plain(v.help)}`);
     }
   }
 }
@@ -1214,42 +1261,61 @@ function worstViolation(results) {
   return worst; // -1 = none
 }
 
+// Playwright's own error repeats the launch command, so match only what Chrome or
+// Playwright say when the sandbox itself is the problem.
+const SANDBOX_ERROR = /No usable sandbox|without --no-sandbox is not supported|sandboxing failed|setuid sandbox|SUID sandbox|Failed to move to new namespace/i;
+
+function launchHelp(message) {
+  if (!SANDBOX_ERROR.test(message)) return `Set --chrome <path> or CHROME_PATH. (${message})`;
+  return 'Its sandbox could not start here. This is usual when running as root, in some containers, '
+    + 'and with a Chromium that Linux has not been told to trust.\n'
+    + 'Run as a normal user with an installed Google Chrome if you can. If you trust every page you scan, '
+    + `--no-sandbox or A11Y_NO_SANDBOX=1 turns the sandbox off.\n(${message.split('\n').find((line) => SANDBOX_ERROR.test(line)).trim()})`;
+}
+
 (async () => {
   const opts = parseArgs(process.argv.slice(2));
-  if (opts.help || opts.urls.length === 0) { help(); process.exit(opts.help ? 0 : 2); }
+  if (opts.help || opts.urls.length === 0) { help(); process.exit(opts.help ? EXIT.passed : EXIT.usage); }
+
+  if (opts.noSandbox) {
+    console.error(`${C.yellow}Warning:${C.reset} Chrome is running without its sandbox. Scan only pages you trust.`);
+  }
 
   let browser;
   try {
     browser = await chromium.launch({
       executablePath: opts.chromePath || undefined,
       channel: opts.chromePath ? undefined : 'chrome',
-      args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+      // Playwright adds --no-sandbox by itself unless this is exactly true.
+      chromiumSandbox: !opts.noSandbox,
+      args: ['--disable-dev-shm-usage', '--disable-gpu'],
     });
   } catch (e) {
-    console.error(`${C.red}Could not launch Chrome.${C.reset} Set --chrome <path> or CHROME_PATH. (${e?.message || e})`);
-    process.exit(2);
+    console.error(`${C.red}Could not launch Chrome.${C.reset} ${launchHelp(e?.message || String(e))}`);
+    process.exit(EXIT.usage);
   }
 
   const ctx = await browser.newContext({ userAgent: 'Mozilla/5.0 (compatible; A11yScanBot/0.1; +accessibilityscanner.app)' });
   const results = [];
-  for (const url of opts.urls) results.push(await scanUrl(ctx, url, opts.timeout));
+  for (const url of opts.urls) results.push(await scanUrl(ctx, url, opts));
   await browser.close();
 
+  // A page that was not scanned says nothing about its accessibility, so it can never
+  // count as a pass, whatever --fail-on is.
+  const notScanned = results.filter((r) => r.error).map((r) => r.url);
+  const failing = opts.failOn !== 'none' && worstViolation(results) >= SEVERITY.indexOf(opts.failOn);
+  const status = notScanned.length ? 'notScanned' : failing ? 'violations' : 'passed';
+  process.exitCode = EXIT[status];
+
   if (opts.json) {
-    process.stdout.write(JSON.stringify({ results }, null, 2) + '\n');
-  } else {
-    printReport(results, opts.failOn);
+    process.stdout.write(JSON.stringify({ status, exitCode: EXIT[status], notScanned, results }, null, 2) + '\n');
+    return;
   }
 
-  // CI gate: exit non-zero if anything at/above the threshold was found.
-  if (opts.failOn !== 'none') {
-    const threshold = SEVERITY.indexOf(opts.failOn);
-    const worst = worstViolation(results);
-    if (worst >= threshold) {
-      if (!opts.json) console.log(`\n${C.red}${C.bold}✗ Failing:${C.reset} found violations at or above "${opts.failOn}".`);
-      process.exit(1);
-    }
+  printReport(results, opts.failOn);
+  if (failing) console.log(`\n${C.red}${C.bold}✗ Failing:${C.reset} found violations at or above "${opts.failOn}".`);
+  if (notScanned.length) {
+    console.log(`\n${C.red}${C.bold}✗ Not scanned:${C.reset} ${notScanned.join(', ')}\n  No result for ${notScanned.length === 1 ? 'this page' : 'these pages'}, so this run is not a pass.`);
   }
-  if (!opts.json) console.log(`\n${C.green}✓ Passed the "${opts.failOn}" threshold.${C.reset}`);
-  process.exit(0);
+  if (status === 'passed') console.log(`\n${C.green}✓ Passed the "${opts.failOn}" threshold.${C.reset}`);
 })();

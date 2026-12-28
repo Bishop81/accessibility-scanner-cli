@@ -33,8 +33,18 @@ a11y-scan https://example.com https://example.com/pricing --fail-on critical
 a11y-scan https://example.com --json > report.json
 ```
 
-Exit code is **non-zero** when a violation at or above `--fail-on` is found (default
-`serious`) — perfect as a CI gate.
+The exit code tells CI what happened:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every page was scanned and nothing reached the `--fail-on` level (default `serious`) |
+| `1` | Violations at or above the `--fail-on` level |
+| `2` | Wrong options, or Chrome could not start |
+| `3` | At least one page did not load, answered with HTTP 400 or higher, or could not be tested, so there is no result for it. Applies with `--fail-on none` too, and wins over `1` |
+
+`--json` carries the same answer in `status` (`passed`, `violations`, `notScanned`), `exitCode`
+and `notScanned` (the URLs), next to `results`. Each result has its `httpStatus`, and an `error` if it was
+not scanned. A redirect is judged by the page it ends on.
 
 | Option | Default | |
 |---|---|---|
@@ -42,6 +52,15 @@ Exit code is **non-zero** when a violation at or above `--fail-on` is found (def
 | `--json` | off | machine-readable output |
 | `--chrome <path>` | `chrome` channel | or set `CHROME_PATH` |
 | `--timeout <secs>` | `30` | per-page navigation timeout |
+| `--allow-http-errors` | off | scan pages that answer with HTTP 400 or higher, such as your own 404 page |
+| `--no-sandbox` | off | run Chrome without its sandbox, or set `A11Y_NO_SANDBOX=1` |
+
+### Root and containers
+
+Chrome runs with its sandbox, which keeps a hostile page away from your files. The sandbox cannot
+start as root, or in some containers. The CLI then exits with code 2 and says so. Run as a normal
+user if you can. If you trust every page you scan, turn the sandbox off with `--no-sandbox`
+or `A11Y_NO_SANDBOX=1`. In a GitHub workflow, set the variable under `env:`.
 
 Each page is scrolled before testing so lazy content renders, which costs a few seconds
 (roughly 4s → 9s per page). The pass is bounded at 12s and is skipped on pages that cannot
@@ -57,11 +76,16 @@ jobs:
   a11y:
     runs-on: ubuntu-latest   # ships Google Chrome
     steps:
-      - uses: Bishop81/accessibility-scanner-cli@v0.1.0
+      - uses: Bishop81/accessibility-scanner-cli@v0.3.0
         with:
           urls: https://staging.example.com
           fail-on: serious
 ```
+
+For several pages, separate the URLs with spaces or new lines. Each must start with `http://` or
+`https://`.
+
+To scan your own error page on purpose, add `allow-http-errors: true`.
 
 Prefer plain `npx`? `- run: npx --yes accessibility-scanner-cli <url> --fail-on serious`.
 

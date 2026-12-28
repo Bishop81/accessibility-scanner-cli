@@ -5,15 +5,51 @@ branding:
   color: 'green'
 inputs:
   urls:
-    description: 'Space-separated URLs to scan'
+    description: 'URLs to scan, separated by spaces or new lines. Each must start with http:// or https://'
     required: true
   fail-on:
     description: 'Fail at/above this severity: minor | moderate | serious | critical | none'
     required: false
     default: 'serious'
+  allow-http-errors:
+    description: 'Set to true to scan pages that answer with HTTP 400 or higher, such as your own 404 page. Otherwise they fail the step.'
+    required: false
+    default: 'false'
 runs:
   using: 'composite'
   steps:
     # GitHub-hosted ubuntu runners ship Google Chrome, which the CLI uses.
+    # Inputs reach the script only as environment variables. Writing an input
+    # expression inside `run` would let its text run as shell commands.
     - shell: bash
-      run: npx --yes accessibility-scanner-cli ${{ inputs.urls }} --fail-on ${{ inputs.fail-on }}
+      env:
+        INPUT_URLS: ${{ inputs.urls }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_ALLOW_HTTP_ERRORS: ${{ inputs.allow-http-errors }}
+      run: |
+        set -euo pipefail
+        case "$INPUT_FAIL_ON" in
+          minor|moderate|serious|critical|none) ;;
+          *) echo "fail-on must be minor, moderate, serious, critical or none." >&2; exit 2 ;;
+        esac
+        OPTIONS=(--fail-on "$INPUT_FAIL_ON")
+        case "$INPUT_ALLOW_HTTP_ERRORS" in
+          true) OPTIONS+=(--allow-http-errors) ;;
+          false) ;;
+          *) echo "allow-http-errors must be true or false." >&2; exit 2 ;;
+        esac
+        URLS=()
+        read -r -d '' -a URLS <<< "$INPUT_URLS" || true
+        if [ "${#URLS[@]}" -eq 0 ]; then echo "urls is empty." >&2; exit 2; fi
+        for url in "${URLS[@]}"; do
+          case "$url" in
+            http://*|https://*) ;;
+            *) echo "Every item in urls must start with http:// or https://" >&2; exit 2 ;;
+          esac
+        done
+        # Run from an empty folder with its own package.json. From the checked-out code, npx would
+        # use a package or .npmrc that a pull request put there instead of ours.
+        RUN_DIR="$(mktemp -d)"
+        trap 'rm -rf "$RUN_DIR" || true' EXIT
+        echo '{}' > "$RUN_DIR/package.json"
+        (cd "$RUN_DIR" && npx --yes --package=accessibility-scanner-cli@0.3.0 -- a11y-scan "${URLS[@]}" "${OPTIONS[@]}")
