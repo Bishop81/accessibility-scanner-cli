@@ -5,10 +5,11 @@
 // browser download). By accessibilityscanner.app.
 
 import { chromium } from 'playwright-core';
+import { readFileSync } from 'fs';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
-const axePath = require.resolve('axe-core');
+const axeSource = readFileSync(require.resolve('axe-core'), 'utf8');
 
 // Ceiling on the settle pass below.
 const SETTLE_MAX_MS = 12000;
@@ -150,7 +151,9 @@ async function scanUrl(browserCtx, url, timeout) {
       await page.evaluate(settlePage, { maxMs: SETTLE_MAX_MS });
       await page.waitForLoadState('networkidle', { timeout: 5000 });
     } catch { /* hostile or navigating page — scan the state we have */ }
-    await page.addScriptTag({ path: axePath });
+    // Not addScriptTag: that writes an inline <script>, which a strict Content Security Policy
+    // refuses. And not bypassCSP, which would let the page run scripts its visitors never get.
+    await page.evaluate(axeSource);
     const out = await page.evaluate(async () => {
       const r = await window.axe.run(document, {
         runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] },
@@ -367,7 +370,8 @@ async function resolveColorContrast(results) {
   // work at all, and rasters are cached per URL, so the common case is cheap.
   const MAX_NODES = 500;
   const GRID = 7;                // 49 samples per node is plenty to find a worst case
-  const overBudget = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) > DEADLINE;
+  const LAYER_CHECK_MS = 1500;   // of that budget, kept for the check for layers in between
+  const overBudget = (reserve = 0) => (typeof performance !== 'undefined' ? performance.now() : Date.now()) > DEADLINE - reserve;
 
   // Split on commas that are NOT inside parentheses. A naive split tears
   // "radial-gradient(120% 80% at 50% -10%, color(srgb ...), ...)" apart at its first
@@ -500,9 +504,12 @@ async function resolveColorContrast(results) {
     return value;
   }
 
-  // The background layers between the text and an opaque backdrop, nearest first.
+  // The background layers between the text and an opaque backdrop, nearest first, and the
+  // element whose background ended the walk. The page itself stands in for <body>, whose
+  // background is normally painted on the whole canvas and not in its own box.
   function layersFor(el) {
     const out = [];
+    const upTo = (hop) => ({ layers: out, end: hop === document.body ? document.documentElement : hop });
     for (let hop = el; hop; hop = hop.parentElement) {
       const cs = getComputedStyle(hop);
       const image = cs.backgroundImage || 'none';
@@ -537,17 +544,131 @@ async function resolveColorContrast(results) {
       const bc = parseRgb(cs.backgroundColor);
       if (bc && bc.a > 0) {
         out.push({ kind: 'color', color: bc });
-        if (bc.a === 1) return out;    // fully opaque: nothing below it shows through
+        if (bc.a === 1) return upTo(hop);    // fully opaque: nothing below it shows through
       }
       // A gradient or image with no transparency also terminates the stack, but we
       // cannot know that without sampling, so the sampler decides and we keep walking.
       if (out.length && out[out.length - 1].kind !== 'color') {
         const last = out[out.length - 1];
-        if (last.kind === 'gradient' && last.stops.every((s) => s.a === 1)) return out;
-        if (last.kind === 'image') return out;
+        if (last.kind === 'gradient' && last.stops.every((s) => s.a === 1)) return upTo(hop);
+        if (last.kind === 'image') return upTo(hop);
       }
     }
-    return out;
+    return upTo(document.documentElement);
+  }
+
+  // Which of these texts have nothing painted between them and the element whose background
+  // was measured? layersFor follows only parents, and for a real element in between, such as
+  // a dark <div> over a photo, axe names just the photo. So ask the browser what lies under
+  // the text. Any doubt leaves a text out of the answer, and it stays "needs review".
+  //
+  // Runs without a pause, so the page never sees the changes made here: hit testing skips
+  // elements with pointer-events: none and everything outside the viewport.
+  // The answer only chooses between a verdict and "needs review"; it never changes a ratio.
+  function withNothingBetween(texts) {
+    const clear = new Set();
+    const sheetsBefore = [...document.adoptedStyleSheets];
+
+    const painted = (cs) => {
+      const c = parseRgb(cs.backgroundColor);
+      return !c || c.a > 0 || (cs.backgroundImage || 'none') !== 'none';
+    };
+    const pseudoPaints = (el, which) => {
+      const cs = getComputedStyle(el, which);
+      if (cs.content === 'none' || cs.content === 'normal') return false;
+      return painted(cs) || /url\(|gradient\(/.test(cs.content);
+    };
+    const paints = (el) => {
+      for (let hop = el; hop; hop = hop.parentElement) {
+        if (parseFloat(getComputedStyle(hop).opacity) === 0) return false;
+      }
+      if (getComputedStyle(el).visibility !== 'visible') return false;
+      return el.closest('svg') !== null
+        || ['img', 'video', 'canvas', 'iframe', 'object', 'embed'].includes(el.localName)
+        || el.shadowRoot !== null || el.localName.includes('-')     // what is inside is not listed
+        || painted(getComputedStyle(el))
+        || pseudoPaints(el, '::before') || pseudoPaints(el, '::after');
+    };
+
+    // One box per line of the text itself; an element's own box can be much larger.
+    const linesOf = (el) => {
+      const lines = [];
+      for (const child of el.childNodes) {
+        if (child.nodeType !== 3 || !child.data.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(child);
+        lines.push(...range.getClientRects());
+      }
+      if (!lines.length && /^(input|select|textarea)$/.test(el.localName)) lines.push(...el.getClientRects());
+      return lines.filter((r) => r.width >= 1 && r.height >= 1);
+    };
+    const inView = (r) => r.left >= 0 && r.right <= window.innerWidth
+      && r.top + r.height / 2 >= 0 && r.top + r.height / 2 < window.innerHeight;
+
+    let unhittable = [];
+    const nothingBetween = (el, end) => {
+      const count = linesOf(el).length;
+      if (!count) return false;
+      const checks = Math.min(count, 20);
+      for (let i = 0; i < checks; i++) {
+        const at = checks === 1 ? 0 : Math.round((i * (count - 1)) / (checks - 1));
+        let line = linesOf(el)[at];
+        if (line && !inView(line)) {
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          line = linesOf(el)[at];
+        }
+        if (line && !inView(line)) {     // one line of a text taller than the window
+          window.scrollBy({ left: 0, top: line.top + line.height / 2 - window.innerHeight / 2, behavior: 'instant' });
+          line = linesOf(el)[at];
+        }
+        if (!line) return false;
+
+        const y = line.top + line.height / 2;
+        for (const part of [0.05, 0.25, 0.5, 0.75, 0.95]) {
+          const x = line.left + line.width * part;
+          const hits = document.elementsFromPoint(x, y);
+          const from = hits.indexOf(el), to = hits.indexOf(end);
+          if (from === -1 || to < from) return false;
+          // When the text's own background was measured, only its children can lie on it.
+          const under = el === end ? hits.slice(from + 1).filter((h) => el.contains(h)) : hits.slice(from + 1, to);
+          if (under.some((h) => !h.contains(el) && paints(h))) return false;
+          if (unhittable.some((h) => {
+            const r = h.getBoundingClientRect();
+            return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom && !h.contains(el) && paints(h);
+          })) return false;
+        }
+      }
+      return true;
+    };
+
+    try {
+      const sheet = new CSSStyleSheet();   // a <style> tag can be refused by the page's policy
+      sheet.replaceSync('*:not(#_#_#_) { pointer-events: auto !important; }');
+      document.adoptedStyleSheets = [...sheetsBefore, sheet];
+      // An inline !important rule still wins over that, and inert content is never hit.
+      unhittable = Array.from(document.body.querySelectorAll('*')).filter((h) => (
+        getComputedStyle(h).pointerEvents === 'none' || h.closest('[inert]') !== null));
+
+      for (const { node, el, end } of texts) {
+        if (overBudget()) break;
+        const places = [];
+        for (let hop = el.parentElement; hop; hop = hop.parentElement) places.push([hop, hop.scrollLeft, hop.scrollTop]);
+        try {
+          if (nothingBetween(el, end)) clear.add(node);
+        } catch (e) {
+          // stays "needs review"
+        } finally {
+          for (const [hop, left, top] of places) {
+            if (hop.scrollLeft !== left || hop.scrollTop !== top) hop.scrollTo({ left, top, behavior: 'instant' });
+          }
+        }
+      }
+    } catch (e) {
+      // whatever was not checked stays "needs review"
+    } finally {
+      document.adoptedStyleSheets = sheetsBefore;
+    }
+    return clear;
   }
 
   // Candidate backdrop colours under `rect`, or null when they cannot be known.
@@ -642,13 +763,14 @@ async function resolveColorContrast(results) {
   }
 
   const UNSEEN_LAYER = ['pseudoContent', 'bgOverlap', 'elmPartiallyObscured', 'elmPartiallyObscuring'];
-  const keep = [];
+  let keep = [];
   const failed = [];
+  const measured = [];
   let processed = 0;
 
   for (const node of entry.nodes) {
     try {
-      if (processed >= MAX_NODES || overBudget()) { keep.push(node); continue; }
+      if (processed >= MAX_NODES || overBudget(LAYER_CHECK_MS)) { keep.push(node); continue; }
       processed++;
 
       // axe saw something layersFor cannot: a pseudo-element, or an element that is not an
@@ -673,8 +795,9 @@ async function resolveColorContrast(results) {
       const weight = parseInt(cs.fontWeight, 10) || 400;
       const required = (fontPx >= 24 || (fontPx >= 18.66 && weight >= 700)) ? 3 : 4.5;
 
-      const layers = layersFor(el);
-      if (!layers || !layers.length) { keep.push(node); continue; }
+      const walked = layersFor(el);
+      if (!walked || !walked.layers.length) { keep.push(node); continue; }
+      const { layers, end } = walked;
       if (!layers.some((l) => l.kind === 'image' || l.kind === 'gradient' || l.color.a < 1)) {
         keep.push(node); continue;     // plain opaque colour: axe had another reason
       }
@@ -687,20 +810,30 @@ async function resolveColorContrast(results) {
       for (const b of backdrops) worst = Math.min(worst, contrast(fg.a < 1 ? over(fg, b) : fg, b));
       if (!isFinite(worst)) { keep.push(node); continue; }
 
-      if (worst < required) {
-        const what = layers.some((l) => l.kind === 'image')
-          ? 'a background image'
-          : layers.some((l) => l.kind === 'gradient') ? 'a gradient' : 'a translucent layer';
-        node.failureSummary =
-          'Element sits on ' + what + '. Measured at its lowest-contrast point the ratio is '
-          + worst.toFixed(2) + ':1, below the required ' + required + ':1.';
-        failed.push(node);
-      }
-      // worst >= required → legible everywhere it is painted → resolved, drop it
+      measured.push({ node, el, end, layers, worst, required });
     } catch (e) {
       keep.push(node);                 // never turn an error into a pass
     }
   }
+
+  const clear = measured.length ? withNothingBetween(measured) : new Set();
+  for (const { node, layers, worst, required } of measured) {
+    if (!clear.has(node)) { keep.push(node); continue; }
+
+    if (worst < required) {
+      const what = layers.some((l) => l.kind === 'image')
+        ? 'a background image'
+        : layers.some((l) => l.kind === 'gradient') ? 'a gradient' : 'a translucent layer';
+      node.failureSummary =
+        'Element sits on ' + what + '. Measured at its lowest-contrast point the ratio is '
+        + worst.toFixed(2) + ':1, below the required ' + required + ':1.';
+      failed.push(node);
+    }
+    // worst >= required → legible everywhere it is painted → resolved, drop it
+  }
+
+  const kept = new Set(keep);
+  keep = entry.nodes.filter((node) => kept.has(node));   // in the order axe gave
 
   if (keep.length) { entry.nodes = keep; } else { results.incomplete.splice(ci, 1); }
 
